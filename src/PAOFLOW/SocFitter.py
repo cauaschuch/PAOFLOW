@@ -92,6 +92,16 @@ class soc_fitter:
         self.Ef = fermi_level
         self.guess = guess
         self.FR_bands = read_qe_bands(bands_soc_path, self.Ef)
+        # Both SR eigenvalues and FR bands are already relative to their Fermi levels.
+        # Mirror do_projectability's boundary band, independently of the Hamiltonian shift.
+        maxbnd = attr['bnd']
+        if maxbnd == attr['nawf']:
+            maxbnd -= 1
+        maxbnd = min(maxbnd, arry['my_eigsmat'].shape[0] - 1)
+        cutoff = np.amin(arry['my_eigsmat'][maxbnd, :, :])
+        self.fit_mask = self.FR_bands[:, self.begin_bnd_fit : self.end_bnd_fit] <= cutoff
+        if not self.fit_mask.any():
+            raise ValueError('No reference DFT points at or below the projectability cutoff')
         self.soc_strengh_dict = fit_soc_strength(self)
         plot_final_bands(self)
 
@@ -131,7 +141,7 @@ class soc_fitter:
                 f'Band shape mismatch: ' f'PAOFLOW={pao_fit.shape}, ' f'DFT={dft_fit.shape}'
             )
 
-        diff = pao_fit - dft_fit
+        diff = pao_fit[self.fit_mask] - dft_fit[self.fit_mask]
 
         error = np.mean(diff**2)
 
