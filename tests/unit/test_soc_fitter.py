@@ -66,18 +66,18 @@ class TestSocCutoff(TestCase):
         pao = Mock()
         pao.data_controller.data_dicts.return_value = (
             {'configuration': {'Gd': ['5D', '4F']}, 'my_eigsmat': np.array([[[-1]], [[0]]])},
-            dict(nelec=4, bnd=1, nawf=2),
+            dict(nelec=6, bnd=1, nawf=2),
         )
         data = '0 -1\n1 -1\n\n0 0\n1 1\n\n0 1\n1 0'
 
         def trial(values):
             (xi,) = values
-            return np.array([[0, 0.5 + xi, -10], [1, -10, 1.0 - xi]])
+            return np.array([[0, -20, -19, 0.5 + xi, -10], [1, -20, -19, -10, 1.0 - xi]])
 
         self.addCleanup(soc.plt.close, 'all')
         with (
             patch.object(soc, 'open', return_value=StringIO(data), create=True),
-            patch.object(soc, 'calc_1st_bnd', return_value=0),
+            patch.object(soc, 'calc_1st_bnd', return_value=2),
             patch.object(soc.soc_fitter, 'run_paoflow_soc', side_effect=trial),
             patch.object(soc.plt, 'close') as close,
         ):
@@ -90,3 +90,39 @@ class TestSocCutoff(TestCase):
         self.assertAlmostEqual(fit.delta_EF, 0.75, places=5)
         figure = close.call_args.args[0]
         np.testing.assert_allclose(figure.axes[0].lines[0].get_ydata(), [0, -10.75], atol=1e-5)
+
+    def make_shifted_elk_fit(self, window, **options):
+        pao = Mock()
+        pao.data_controller.data_dicts.return_value = (
+            {'configuration': {'Gd': ['4F']}, 'my_eigsmat': np.array([[[-2]], [[0]]])},
+            dict(nelec=14, bnd=1, nawf=2, Efermi=5),
+        )
+        data = '\n\n'.join(f'0 {i / 100}\n1 {i / 100}' for i in range(20))
+        with (
+            patch.object(soc, 'open', return_value=StringIO(data), create=True),
+            patch.object(soc, 'calc_1st_bnd', return_value=2),
+            patch.object(soc, 'fit_soc_strength'),
+            patch.object(soc, 'plot_final_bands'),
+        ):
+            return soc.soc_fitter(
+                pao, 'BAND.OUT', orb={'Gd': ['4F']}, N_extra_bands=-2,
+                DFT_code='Elk', shift_DFT_bands=window, renorm_EF=True, **options,
+            )
+
+    def test_shifted_elk_empty_cutoff_reports_diagnostics(self):
+        with patch('sys.stdout', new_callable=StringIO) as output:
+            with self.assertRaisesRegex(ValueError, 'No reference DFT points'):
+                self.make_shifted_elk_fit([8, 18])
+        for message in (
+            'reference (2, 20)', 'selected (2, 10)', 'Selected energy range',
+            'Projectability cutoff 0 eV', 'Accepted fitting points 0/20',
+        ):
+            self.assertIn(message, output.getvalue())
+
+    def test_shifted_elk_without_cutoff(self):
+        fit = self.make_shifted_elk_fit([8, 18], projectability_cutoff=False)
+        np.testing.assert_array_equal(fit.fit_mask, np.ones((2, 10), dtype=bool))
+        selected = fit.FR_bands[:, fit.reference_window]
+        np.testing.assert_allclose(selected[0], np.arange(8, 18) * 27.211386 / 100)
+        with self.assertRaisesRegex(ValueError, 'Expected 10 PAOFLOW bands, got 9'):
+            self.make_shifted_elk_fit([8, 17], projectability_cutoff=False)

@@ -50,7 +50,11 @@ class soc_fitter:
         DFT_code : str, optional
             Reference format, QE (default) or Elk (BAND.OUT in Hartree).
         shift_DFT_bands : pair of int, optional
-            Zero-based Elk [start, stop) range applied before the fitting window.
+            Zero-based Elk [start, stop) range paired directly with the PAOFLOW
+            fitting window. Both windows must contain the same number of bands.
+        projectability_cutoff : bool, optional
+            By default, exclude reference points above the SR projectability limit.
+            Set False to fit every point in the selected window.
 
         Attributes
         ----------
@@ -93,6 +97,7 @@ class soc_fitter:
         renorm_EF=False,
         DFT_code='QE',
         shift_DFT_bands=None,
+        projectability_cutoff=True,
     ):
         arry, attr = pao_sr.data_controller.data_dicts()
         self.pao_sr = pao_sr
@@ -105,8 +110,11 @@ class soc_fitter:
         self.guess = guess
         self.renorm_EF = renorm_EF
         self.delta_EF = 0.0
+        self.reference_window = slice(self.begin_bnd_fit, self.end_bnd_fit)
         if DFT_code.lower() == 'elk':
-            self.FR_bands = read_elk_bands(bands_soc_path, self.Ef, shift_DFT_bands)
+            self.FR_bands = read_elk_bands(bands_soc_path, self.Ef)
+            if shift_DFT_bands is not None:
+                self.reference_window = _elk_window(self.FR_bands, shift_DFT_bands)
         elif DFT_code.lower() == 'qe':
             if shift_DFT_bands is not None:
                 raise ValueError('shift_DFT_bands requires Elk reference bands')
@@ -114,14 +122,33 @@ class soc_fitter:
         else:
             raise ValueError("DFT_code must be 'QE' or 'Elk'")
 
-        # Both SR eigenvalues and FR bands are already relative to their Fermi levels.
-        # Mirror do_projectability's boundary band, independently of the Hamiltonian shift.
-        maxbnd = attr['bnd']
-        if maxbnd == attr['nawf']:
-            maxbnd -= 1
-        maxbnd = min(maxbnd, arry['my_eigsmat'].shape[0] - 1)
-        cutoff = np.amin(arry['my_eigsmat'][maxbnd, :, :])
-        self.fit_mask = self.FR_bands[:, self.begin_bnd_fit : self.end_bnd_fit] <= cutoff
+        # ELK BAND.OUT is normally relative to EF already (fermi_level=0).
+        # The fitted correction shifts only PAOFLOW, never this reference mask.
+        selected = self.FR_bands[:, self.reference_window]
+        print(f'{DFT_code} reference {self.FR_bands.shape}, subtracting {self.Ef:g} eV, '
+              f'range [{self.FR_bands.min():g}, {self.FR_bands.max():g}] eV')
+        print(f'PAOFLOW [{self.begin_bnd_fit}:{self.end_bnd_fit}], reference '
+              f'[{self.reference_window.start}:{self.reference_window.stop}], '
+              f'selected {selected.shape}')
+        if not selected.size or selected.shape[1] != self.end_bnd_fit - self.begin_bnd_fit:
+            raise ValueError(
+                f'Expected {self.end_bnd_fit - self.begin_bnd_fit} PAOFLOW bands, '
+                f'got {selected.shape[1]} selected reference bands'
+            )
+        print(f'Selected energy range [{selected.min():g}, {selected.max():g}] eV')
+        if projectability_cutoff:
+            # Mirror do_projectability independently of the Hamiltonian shift.
+            maxbnd = attr['bnd']
+            if maxbnd == attr['nawf']:
+                maxbnd -= 1
+            maxbnd = min(maxbnd, arry['my_eigsmat'].shape[0] - 1)
+            cutoff = np.amin(arry['my_eigsmat'][maxbnd, :, :])
+            print(f'Projectability cutoff {cutoff:g} eV (SR band {maxbnd})')
+            self.fit_mask = selected <= cutoff
+        else:
+            print('Projectability cutoff disabled')
+            self.fit_mask = np.ones(selected.shape, dtype=bool)
+        print(f'Accepted fitting points {self.fit_mask.sum()}/{selected.size}')
         if not self.fit_mask.any():
             raise ValueError('No reference DFT points at or below the projectability cutoff')
         self.soc_strengh_dict = fit_soc_strength(self)
@@ -162,7 +189,7 @@ class soc_fitter:
         nbnd_max = self.end_bnd_fit
 
         pao_fit = pao_bands[:, nbnd_min + 1 : nbnd_max + 1] - delta_EF
-        dft_fit = dft_bands[:, nbnd_min:nbnd_max]
+        dft_fit = dft_bands[:, self.reference_window]
 
         if pao_fit.shape != dft_fit.shape:
             raise ValueError(
@@ -311,10 +338,14 @@ def read_elk_bands(filename, fermi_level=0.0, shift_DFT_bands=None):
     bands = _read_band_blocks(filename, fermi_level, AU, 'Elk')
     if shift_DFT_bands is None:
         return bands
+    return bands[:, _elk_window(bands, shift_DFT_bands)]
+
+
+def _elk_window(bands, shift_DFT_bands):
     start, stop = shift_DFT_bands
     if not 0 <= start < stop <= bands.shape[1]:
         raise ValueError(f'Invalid Elk band range {shift_DFT_bands} for {bands.shape[1]} bands')
-    return bands[:, start:stop]
+    return slice(start, stop)
 
 
 def _read_band_blocks(filename, fermi_level, scale, code):
@@ -451,7 +482,7 @@ def plot_final_bands(self):
     nbnd_max = self.end_bnd_fit
 
     pao_fit = pao_bands[:, nbnd_min:nbnd_max]
-    dft_fit = dft_bands[:, nbnd_min:nbnd_max]
+    dft_fit = dft_bands[:, self.reference_window]
 
     # ---------------------------------
     # Plot
