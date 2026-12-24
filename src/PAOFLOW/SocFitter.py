@@ -181,10 +181,8 @@ class soc_fitter:
             return params[:-1], float(params[-1])
         return params, 0.0
 
-    def band_error(self, params, dft_bands):
-        soc_values, delta_EF = self._split_params(params)
-        pao_bands = self.run_paoflow_soc(soc_values)
-
+    def _compare_bands(self, pao_bands, dft_bands, delta_EF):
+        # Column zero contains the path coordinate. Only shift raw PAOFLOW energies.
         nbnd_min = self.begin_bnd_fit
         nbnd_max = self.end_bnd_fit
 
@@ -197,7 +195,13 @@ class soc_fitter:
             )
 
         diff = pao_fit[self.fit_mask] - dft_fit[self.fit_mask]
+        return pao_fit, dft_fit, diff
 
+    def band_error(self, params, dft_bands):
+        soc_values, delta_EF = self._split_params(params)
+        pao_bands = self.run_paoflow_soc(soc_values)
+
+        pao_fit, dft_fit, diff = self._compare_bands(pao_bands, dft_bands, delta_EF)
         error = np.mean(diff**2)
 
         # ============================================================
@@ -266,7 +270,7 @@ def fit_soc_strength(self):
     element = next(iter(self.soc_shell_dict))
     soc_element = estimate_soc(element)
     initial = [soc_element] * n_soc
-    bounds = [(soc_element * 0.6, soc_element * 1.4)] * n_soc
+    bounds = [(soc_element * 0.1, soc_element * 1.4)] * n_soc
     if self.renorm_EF:
         initial.append(0.0)
         bounds.append((None, None))
@@ -279,10 +283,14 @@ def fit_soc_strength(self):
         options={'maxiter': 40},
     )
     soc_values, self.delta_EF = self._split_params(res.x)
-    self.fitted_soc = soc_values
+    self.fitted_soc = soc_values.copy()
     print('SOC fitted:', soc_values)
     if self.renorm_EF:
+        self.optimizer_mse = float(res.fun)
+        self.optimizer_success = res.success
         print('Fermi-level correction:', self.delta_EF, 'eV')
+        print('Optimizer converged:', res.success, res.message)
+        print('Optimizer MSE:', self.optimizer_mse, 'eV^2')
     SOC_final_dict = build_soc_dict(self, soc_values)
 
     # UGLIEST FIT
@@ -458,31 +466,11 @@ def plot_final_bands(self):
         pao_data = np.loadtxt('./output/bands_0.dat')
 
     pao_kpoints = pao_data[:, 0]
-    pao_bands = pao_data[:, 1:] - self.delta_EF
-
-    # ---------------------------------
-    # DFT bands
-    # ---------------------------------
-    dft_bands = self.FR_bands
-
-    # ---------------------------------
-    # Check dimensions
-    # ---------------------------------
-    # if pao_bands.shape != dft_bands.shape:
-    #    raise ValueError(
-    #        f'Band shape mismatch: '
-    #        f'PAOFLOW={pao_bands.shape}, '
-    #        f'DFT={dft_bands.shape}'
-    #    )
-
-    # ---------------------------------
-    # Band window
-    # ---------------------------------
-    nbnd_min = self.begin_bnd_fit
-    nbnd_max = self.end_bnd_fit
-
-    pao_fit = pao_bands[:, nbnd_min:nbnd_max]
-    dft_fit = dft_bands[:, self.reference_window]
+    pao_fit, dft_fit, diff = self._compare_bands(pao_data, self.FR_bands, self.delta_EF)
+    if self.renorm_EF:
+        self.final_mse = float(np.mean(diff**2))
+        print('Final MSE:', self.final_mse, 'eV^2')
+        print('Mean fitted residual (PAOFLOW - DFT):', np.mean(diff), 'eV')
 
     # ---------------------------------
     # Plot
