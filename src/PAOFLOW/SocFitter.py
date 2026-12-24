@@ -3,6 +3,8 @@ import matplotlib.pyplot as plt
 import scipy.optimize as so
 import copy
 
+from .utils.constants import AU
+
 
 class soc_fitter:
     """
@@ -43,6 +45,13 @@ class soc_fitter:
             Number of extra bands beyond the total electron count (``nelec``) to include
             in the fitting energy window. Default is ``0``.
 
+        renorm_EF : bool, optional
+            Fit an additional Fermi correction in eV, subtracted from PAOFLOW energies.
+        DFT_code : str, optional
+            Reference format, QE (default) or Elk (BAND.OUT in Hartree).
+        shift_DFT_bands : pair of int, optional
+            Zero-based Elk [start, stop) range applied before the fitting window.
+
         Attributes
         ----------
         pao_sr : PAOFLOW
@@ -81,6 +90,9 @@ class soc_fitter:
         nkpts=100,
         guess=0.2,
         N_extra_bands=0,
+        renorm_EF=False,
+        DFT_code='QE',
+        shift_DFT_bands=None,
     ):
         arry, attr = pao_sr.data_controller.data_dicts()
         self.pao_sr = pao_sr
@@ -91,7 +103,17 @@ class soc_fitter:
         self.begin_bnd_fit, self.end_bnd_fit = calc_1st_bnd(self), attr['nelec'] + N_extra_bands
         self.Ef = fermi_level
         self.guess = guess
-        self.FR_bands = read_qe_bands(bands_soc_path, self.Ef)
+        self.renorm_EF = renorm_EF
+        self.delta_EF = 0.0
+        if DFT_code.lower() == 'elk':
+            self.FR_bands = read_elk_bands(bands_soc_path, self.Ef, shift_DFT_bands)
+        elif DFT_code.lower() == 'qe':
+            if shift_DFT_bands is not None:
+                raise ValueError('shift_DFT_bands requires Elk reference bands')
+            self.FR_bands = read_qe_bands(bands_soc_path, self.Ef)
+        else:
+            raise ValueError("DFT_code must be 'QE' or 'Elk'")
+
         # Both SR eigenvalues and FR bands are already relative to their Fermi levels.
         # Mirror do_projectability's boundary band, independently of the Hamiltonian shift.
         maxbnd = attr['bnd']
@@ -127,13 +149,19 @@ class soc_fitter:
     #        diff = pao_fit - dft_fit
     #        print(np.mean(diff**2))
     #        return np.mean(diff**2)
+    def _split_params(self, params):
+        if self.renorm_EF:
+            return params[:-1], float(params[-1])
+        return params, 0.0
+
     def band_error(self, params, dft_bands):
-        pao_bands = self.run_paoflow_soc(params)
+        soc_values, delta_EF = self._split_params(params)
+        pao_bands = self.run_paoflow_soc(soc_values)
 
         nbnd_min = self.begin_bnd_fit
         nbnd_max = self.end_bnd_fit
 
-        pao_fit = pao_bands[:, nbnd_min + 1 : nbnd_max + 1]
+        pao_fit = pao_bands[:, nbnd_min + 1 : nbnd_max + 1] - delta_EF
         dft_fit = dft_bands[:, nbnd_min:nbnd_max]
 
         if pao_fit.shape != dft_fit.shape:
@@ -211,16 +239,24 @@ def fit_soc_strength(self):
     element = next(iter(self.soc_shell_dict))
     soc_element = estimate_soc(element)
     initial = [soc_element] * n_soc
+    bounds = [(soc_element * 0.6, soc_element * 1.4)] * n_soc
+    if self.renorm_EF:
+        initial.append(0.0)
+        bounds.append((None, None))
     res = so.minimize(
         self.band_error,
         initial,
         args=(self.FR_bands,),
         method='L-BFGS-B',
-        bounds=[(soc_element * 0.6, soc_element * 1.4)] * len(initial),
+        bounds=bounds,
         options={'maxiter': 40},
     )
-    print('SOC fitted:', res.x)
-    SOC_final_dict = build_soc_dict(self, res.x)
+    soc_values, self.delta_EF = self._split_params(res.x)
+    self.fitted_soc = soc_values
+    print('SOC fitted:', soc_values)
+    if self.renorm_EF:
+        print('Fermi-level correction:', self.delta_EF, 'eV')
+    SOC_final_dict = build_soc_dict(self, soc_values)
 
     # UGLIEST FIT
     #    element=next(iter(self.soc_shell_dict))
@@ -268,6 +304,20 @@ def build_soc_dict(self, params):
 
 
 def read_qe_bands(filename, fermi_level):
+    return _read_band_blocks(filename, fermi_level, 1.0, 'QE')
+
+
+def read_elk_bands(filename, fermi_level=0.0, shift_DFT_bands=None):
+    bands = _read_band_blocks(filename, fermi_level, AU, 'Elk')
+    if shift_DFT_bands is None:
+        return bands
+    start, stop = shift_DFT_bands
+    if not 0 <= start < stop <= bands.shape[1]:
+        raise ValueError(f'Invalid Elk band range {shift_DFT_bands} for {bands.shape[1]} bands')
+    return bands[:, start:stop]
+
+
+def _read_band_blocks(filename, fermi_level, scale, code):
     bands = []
     current_band = []
 
@@ -288,7 +338,7 @@ def read_qe_bands(filename, fermi_level):
                 continue
 
             k = float(values[0])
-            energy = float(values[1]) - fermi_level
+            energy = float(values[1]) * scale - fermi_level
 
             current_band.append((k, energy))
 
@@ -297,11 +347,13 @@ def read_qe_bands(filename, fermi_level):
             bands.append(current_band)
 
     # Check that every band has the same number of k-points
+    if not bands:
+        raise ValueError(f'No {code} bands found')
     nk = len(bands[0])
 
     for i, band in enumerate(bands):
         if len(band) != nk:
-            raise ValueError(f'QE band {i} has {len(band)} k-points, ' f'expected {nk}')
+            raise ValueError(f'{code} band {i} has {len(band)} k-points, ' f'expected {nk}')
 
     # Energy matrix: nk × nbands
     dft_bands = np.array([[band[k][1] for band in bands] for k in range(nk)])
@@ -368,10 +420,14 @@ def plot_final_bands(self):
     # ---------------------------------
     # Read final PAOFLOW SOC bands
     # ---------------------------------
-    pao_data = np.loadtxt('./output/bands_0.dat')
+    if self.renorm_EF:
+        # The optimizer's last trial need not be its best point.
+        pao_data = self.run_paoflow_soc(self.fitted_soc)
+    else:
+        pao_data = np.loadtxt('./output/bands_0.dat')
 
     pao_kpoints = pao_data[:, 0]
-    pao_bands = pao_data[:, 1:]
+    pao_bands = pao_data[:, 1:] - self.delta_EF
 
     # ---------------------------------
     # DFT bands

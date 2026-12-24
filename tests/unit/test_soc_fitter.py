@@ -44,3 +44,49 @@ class TestSocCutoff(TestCase):
     def test_empty_selection(self):
         with self.assertRaisesRegex(ValueError, 'No reference DFT points'):
             self.make_fit(cutoff=-1)
+
+    def test_elk_selection_and_units(self):
+        data = '0 -1\n1 -2\n\n0 0.5\n1 0.25\n\n0 0\n1 1\n\n0 2\n1 3'
+        with patch.object(soc, 'open', return_value=StringIO(data), create=True):
+            bands = soc.read_elk_bands('BAND.OUT', 2, [1, 3])
+        expected = np.array([[0.5, 0], [0.25, 1]]) * 27.211386 - 2
+        np.testing.assert_allclose(bands, expected)
+        with patch.object(soc, 'open', return_value=StringIO(data), create=True):
+            with self.assertRaisesRegex(ValueError, 'Invalid Elk band range'):
+                soc.read_elk_bands('BAND.OUT', 0, [2, 5])
+
+    def test_qe_defaults(self):
+        fit = self.make_fit()
+        np.testing.assert_array_equal(fit.FR_bands, [[-5, 1, 3], [-5, 2, 0]])
+        self.assertFalse(fit.renorm_EF)
+        self.assertEqual(fit._split_params([0.1, 0.2]), ([0.1, 0.2], 0.0))
+
+    @patch.object(soc.plt, 'savefig')
+    def test_joint_elk_fit_and_final_plot(self, savefig):
+        pao = Mock()
+        pao.data_controller.data_dicts.return_value = (
+            {'configuration': {'Gd': ['5D', '4F']}, 'my_eigsmat': np.array([[[-1]], [[0]]])},
+            dict(nelec=4, bnd=1, nawf=2),
+        )
+        data = '0 -1\n1 -1\n\n0 0\n1 1\n\n0 1\n1 0'
+
+        def trial(values):
+            (xi,) = values
+            return np.array([[0, 0.5 + xi, -10], [1, -10, 1.0 - xi]])
+
+        self.addCleanup(soc.plt.close, 'all')
+        with (
+            patch.object(soc, 'open', return_value=StringIO(data), create=True),
+            patch.object(soc, 'calc_1st_bnd', return_value=0),
+            patch.object(soc.soc_fitter, 'run_paoflow_soc', side_effect=trial),
+            patch.object(soc.plt, 'close') as close,
+        ):
+            fit = soc.soc_fitter(
+                pao, 'BAND.OUT', orb={'Gd': ['4F']}, N_extra_bands=-2,
+                DFT_code='Elk', shift_DFT_bands=[1, 3], renorm_EF=True,
+            )
+        np.testing.assert_array_equal(fit.fit_mask, [[True, False], [False, True]])
+        np.testing.assert_allclose(fit.soc_strengh_dict['Gd'], [0, 0, 0.25], atol=1e-5)
+        self.assertAlmostEqual(fit.delta_EF, 0.75, places=5)
+        figure = close.call_args.args[0]
+        np.testing.assert_allclose(figure.axes[0].lines[0].get_ydata(), [0, -10.75], atol=1e-5)
